@@ -11,6 +11,60 @@
 #include "pasid.h"
 #include "../iommu-pages.h"
 
+static int intel_pkvm_fill_assignment_data(struct device *dev,
+					   union vm_device_assign_data *data)
+{
+	struct device_domain_info *info;
+
+	if (!dev->iommu || !dev->iommu->iommu_dev ||
+	    dev->iommu->iommu_dev->ops != &intel_iommu_ops)
+		return -ENODEV;
+
+	info = dev_iommu_priv_get(dev);
+	if (!info || !info->iommu)
+		return -ENODEV;
+
+	data->iommu_phys = info->iommu->reg_phys;
+	return 0;
+}
+
+/*
+ * Caller holds the IOMMU group mutex and has completed reclaim (or confirmed
+ * no assignment remains). Keep the device quiescent through restoration.
+ */
+static int intel_pkvm_restore_dma_context(struct device *dev)
+{
+	struct device_domain_info *info;
+	phys_addr_t pgd = 0;
+	u16 did = FLPT_DEFAULT_DID;
+
+	if (!dev->iommu || !dev->iommu->iommu_dev ||
+	    dev->iommu->iommu_dev->ops != &intel_iommu_ops)
+		return -ENODEV;
+
+	info = dev_iommu_priv_get(dev);
+	if (!info || !info->iommu)
+		return -ENODEV;
+	if (sm_supported(info->iommu) || dev_is_real_dma_subdevice(dev))
+		return -EOPNOTSUPP;
+
+	/* A host blocking domain needs the context to remain absent. */
+	if (!info->domain_attached)
+		return 0;
+
+	/* Attached without a paging domain means the host identity domain. */
+	if (info->domain) {
+		if (!intel_domain_is_ss_paging(info->domain))
+			return -EOPNOTSUPP;
+		pgd = virt_to_phys(info->domain->pgd);
+		did = domain_id_iommu(info->domain, info->iommu);
+	}
+
+	/* Replay the binding; the host domain and DID are still attached. */
+	return pkvm_context_mapping(info->iommu, info, info->bus, info->devfn,
+				    pgd);
+}
+
 int __init pkvm_host_prepare_iommu(void)
 {
 	struct dmar_drhd_unit *drhd;
@@ -114,16 +168,23 @@ out:
 	return ret;
 }
 
+static const struct pkvm_host_device_ops intel_host_device_ops = {
+	.fill_assignment_data = intel_pkvm_fill_assignment_data,
+	.restore_dma_context = intel_pkvm_restore_dma_context,
+};
+
 int __init pkvm_host_init_iommu(void)
 {
 	int ret = intel_iommu_init();
 
-	if (!ret)
-		pr_info("IOMMU initialized!\n");
-	else
+	if (ret) {
 		pr_err("IOMMU initialize failed(err=%d)\n", ret);
+		return ret;
+	}
 
-	return ret;
+	pkvm_register_host_device_ops(&intel_host_device_ops);
+	pr_info("IOMMU initialized!\n");
+	return 0;
 }
 
 int pkvm_iec_flush(struct intel_iommu *iommu, bool global, int index, int mask)

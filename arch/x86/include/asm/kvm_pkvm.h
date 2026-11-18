@@ -156,6 +156,15 @@ union vm_device_assign_data {
 #endif
 };
 
+#ifndef __PKVM_HYP__
+struct pkvm_host_device_ops {
+	int (*fill_assignment_data)(struct device *dev, union vm_device_assign_data *data);
+	int (*restore_dma_context)(struct device *dev);
+};
+
+void __init pkvm_register_host_device_ops(const struct pkvm_host_device_ops *ops);
+#endif
+
 #define TO_PKVM_HC(f)		CONCATENATE(__pkvm__, f)
 
 enum pkvm_hc {
