@@ -108,6 +108,10 @@ PKVM_HC(iommu_domain_flush)
 PKVM_HC_IN(iommu_modify_irte)
 #endif
 
+/* device hypercalls */
+PKVM_HC_IN(vm_assign_device)
+PKVM_HC_IN(vm_reclaim_device)
+
 #undef PKVM_HC
 #undef PKVM_HC_OUT
 #undef PKVM_HC_IN

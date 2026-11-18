@@ -150,6 +150,12 @@ struct modify_irte_data {
 };
 #endif
 
+union vm_device_assign_data {
+#ifdef CONFIG_PKVM_INTEL
+	u64 iommu_phys;
+#endif
+};
+
 #define TO_PKVM_HC(f)		CONCATENATE(__pkvm__, f)
 
 enum pkvm_hc {
@@ -268,6 +274,16 @@ union pkvm_hc_data {
 	struct {
 		bool has_intr;
 	} protected_apic_has_interrupt;
+	struct {
+		int vm_handle;
+		u32 group_id;
+		u16 bdf;
+		union vm_device_assign_data platform_data;
+	} vm_assign_device;
+	struct {
+		int vm_handle;
+		u16 bdf;
+	} vm_reclaim_device;
 	struct {
 		u64 data[PKVM_HC_DATA_MAX_NUM];
 	} raw;

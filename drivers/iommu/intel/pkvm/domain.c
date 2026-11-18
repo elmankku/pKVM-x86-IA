@@ -182,6 +182,19 @@ static int iommu_domain_get_did(struct intel_iommu *iommu,
 	return did;
 }
 
+static bool iommu_domain_has_did(struct intel_iommu *iommu,
+				 struct dmar_domain *domain, u16 did)
+{
+	struct iommu_domain_info *info = &domain->iommu_info[iommu->idx];
+	bool matches;
+
+	pkvm_spin_lock(&iommu->did_lock);
+	matches = info->refcnt && info->did == did;
+	pkvm_spin_unlock(&iommu->did_lock);
+
+	return matches;
+}
+
 static void iommu_domain_put_did(struct intel_iommu *iommu,
 				 struct dmar_domain *domain)
 {
@@ -544,30 +557,33 @@ int pkvm_iommu_domain_flush(u64 pgd_gpa, u64 start, u64 last, bool ih)
 	return 0;
 }
 
-/*
- * Caller holds a VM reference. Configure the format once; later assignments
- * must fit that format. This does not allocate a DID or program device entries.
- */
-int pkvm_guest_iommu_configure_domain(struct pkvm_vm *vm,
-				    struct intel_iommu *iommu)
+/* Caller holds a VM reference throughout acquisition or release. */
+static struct dmar_domain *get_guest_iommu_domain(struct pkvm_vm *vm)
 {
 	struct dmar_domain *domain;
-	int agaw, gaw, ret = 0;
 
-	if (!iommu || !vm->dma_domain)
-		return -ENODEV;
 	if (!pkvm_is_protected_vm(&vm->kvm))
-		return -EPERM;
+		return ERR_PTR(-EPERM);
+	if (!vm->dma_domain)
+		return ERR_PTR(-ENODEV);
 
 	domain = __pkvm_get_iommu_domain(vm->dma_domain->pgd);
 	if (!domain)
-		return -ENODEV;
+		return ERR_PTR(-ENODEV);
+	if (domain->owner_vm != vm) {
+		__pkvm_put_iommu_domain(domain);
+		return ERR_PTR(-EPERM);
+	}
+	return domain;
+}
+
+/* The caller holds a reference to the VM-owned domain. */
+static int pkvm_guest_iommu_configure_domain(struct dmar_domain *domain,
+					     struct intel_iommu *iommu)
+{
+	int agaw, gaw, ret = 0;
 
 	pkvm_spin_lock(&domain->lock);
-	if (domain->owner_vm != vm) {
-		ret = -EPERM;
-		goto unlock;
-	}
 	if (domain->agaw >= 0) {
 		if (!iommu_domain_compatible(iommu, domain))
 			ret = -EOPNOTSUPP;
@@ -600,6 +616,103 @@ int pkvm_guest_iommu_configure_domain(struct pkvm_vm *vm,
 	domain->agaw = agaw;
 unlock:
 	pkvm_spin_unlock(&domain->lock);
+	return ret;
+}
+
+/* Caller holds devices_lock across attachment and assignment publication. */
+int pkvm_guest_iommu_attach_device(struct pkvm_vm *vm, u16 bdf,
+				   union vm_device_assign_data pdata,
+				   void **platform_data)
+{
+	/* Require the registered IOMMU's MMIO base address. */
+	struct intel_iommu *iommu = iommu_from_phys(pdata.iommu_phys);
+	struct dmar_domain *domain;
+	int did, ret;
+
+	if (!iommu || iommu->reg_phys != pdata.iommu_phys) {
+		pkvm_err("%s: Invalid IOMMU 0x%llx\n", __func__, pdata.iommu_phys);
+		return -EINVAL;
+	}
+
+	if (sm_supported(iommu))
+		return -EOPNOTSUPP;
+
+	domain = get_guest_iommu_domain(vm);
+	if (IS_ERR(domain))
+		return PTR_ERR(domain);
+
+	did = iommu_domain_get_did(iommu, domain);
+	if (did < 0) {
+		__pkvm_put_iommu_domain(domain);
+		return did;
+	}
+
+	ret = pkvm_guest_iommu_configure_domain(domain, iommu);
+	if (ret)
+		goto put_binding;
+
+	pkvm_spin_lock(&domain->lock);
+	if (!iommu_domain_compatible(iommu, domain))
+		ret = -EINVAL;
+	else
+		ret = pkvm_iommu_replace_lm_context(domain, iommu, did, bdf);
+	pkvm_spin_unlock(&domain->lock);
+	if (ret)
+		goto put_binding;
+
+	*platform_data = iommu;
+
+	/* The installed context owns the domain and DID references. */
+	return 0;
+
+put_binding:
+	pkvm_put_iommu_domain(domain, iommu);
+	return ret;
+}
+
+/* Caller holds devices_lock; host context changes cannot race this sequence. */
+int pkvm_guest_iommu_detach_device(struct pkvm_vm *vm, u16 bdf,
+				   void *platform_data)
+{
+	struct intel_iommu *iommu = platform_data;
+	struct device_domain_info info = {
+		.iommu = iommu, .bus = PCI_BUS_NUM(bdf), .devfn = bdf & 0xff,
+	};
+	struct dmar_domain *domain;
+	struct dmar_domain *binding;
+	struct context_entry *context;
+	int ret = 0;
+
+	if (!iommu) {
+		pkvm_err("%s: Invalid IOMMU\n", __func__);
+		return -EINVAL;
+	}
+
+	domain = get_guest_iommu_domain(vm);
+	if (IS_ERR(domain))
+		return PTR_ERR(domain);
+	if (sm_supported(iommu)) {
+		ret = -EOPNOTSUPP;
+		goto put_domain;
+	}
+
+	pkvm_spin_lock(&domain->lock);
+	pkvm_spin_lock(&iommu->lock);
+	context = iommu_context_addr(iommu, info.bus, info.devfn, 0);
+	/* Allow a teardown retry after the context was already cleared. */
+	if (context && context_present(context) &&
+	    (!iommu_domain_has_did(iommu, domain, context_domain_id(context)) ||
+	     (context->lo & VTD_PAGE_MASK) != __pkvm_pa(domain->pgd)))
+		ret = -EPERM;
+	pkvm_spin_unlock(&iommu->lock);
+
+	if (!ret) {
+		domain_context_clear_one(&info, info.bus, info.devfn, &binding);
+		if (binding)
+			pkvm_put_iommu_domain(binding, iommu);
+	}
+	pkvm_spin_unlock(&domain->lock);
+put_domain:
 	__pkvm_put_iommu_domain(domain);
 	return ret;
 }

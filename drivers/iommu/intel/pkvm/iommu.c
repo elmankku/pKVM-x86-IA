@@ -7,6 +7,7 @@
 #include "pkvm/memory.h"
 #include "pkvm/pkvm.h"
 #include "pkvm/debug.h"
+#include "pkvm/device.h"
 #include "iommu.h"
 
 /*
@@ -940,6 +941,10 @@ static int iommu_init(struct intel_iommu *iommu)
 
 int pkvm_intel_iommu_init(void)
 {
+	struct pkvm_x86_device_ops ops = {
+		.attach_device = pkvm_guest_iommu_attach_device,
+		.detach_device = pkvm_guest_iommu_detach_device,
+	};
 	int i;
 
 	for (i = 0; i < nr_iommus; i++) {
@@ -951,7 +956,7 @@ int pkvm_intel_iommu_init(void)
 
 	init_pt_domain();
 
-	return 0;
+	return pkvm_init_device_ops(&ops);
 }
 
 void pkvm_iommu_pt_flush(unsigned long paddr, unsigned long size)

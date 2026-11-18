@@ -225,8 +225,16 @@ int pkvm_iommu_domain_unmap(u64 pgd_gpa, u64 start_pfn, u64 last_pfn);
 int pkvm_iommu_domain_flush(u64 pgd_gpa, u64 start, u64 last, bool ih);
 int pkvm_iommu_modify_irte(struct modify_irte_data *data);
 
-int pkvm_guest_iommu_configure_domain(struct pkvm_vm *vm,
-				    struct intel_iommu *iommu);
+/* Caller serializes context updates with devices_lock. */
+int pkvm_iommu_replace_lm_context(struct dmar_domain *domain,
+				  struct intel_iommu *iommu, u16 did, u16 bdf);
+int pkvm_guest_iommu_attach_device(struct pkvm_vm *vm, u16 bdf,
+				   union vm_device_assign_data pdata,
+				   void **platform_data);
+int pkvm_guest_iommu_detach_device(struct pkvm_vm *vm, u16 bdf,
+				   void *platform_data);
+
+int pkvm_guest_iommu_domain_get_iova_bits(struct pkvm_vm *vm);
 int pkvm_guest_iommu_init_domain(struct pkvm_vm *vm, phys_addr_t pgd_pa);
 int pkvm_guest_iommu_free_domain(struct pkvm_vm *vm, struct pkvm_memcache *mc);
 
