@@ -2,6 +2,8 @@
 /* Copyright(c) 2026 Google. */
 
 
+#include "asm/kvm_pkvm.h"
+#include "linux/bitops.h"
 #include "pkvm_iommu.h"
 #include <linux/hashtable.h>
 #include <asm/pkvm_spinlock.h>
@@ -412,11 +414,14 @@ struct dmar_domain *pkvm_alloc_iommu_domain(struct alloc_domain_data *data,
 }
 
 static int iommu_domain_map(struct domain_map_data *data,
-			    struct pkvm_vm *owner)
+			    struct pkvm_vm *owner, unsigned long *need_mc_pages)
 {
 	struct dmar_domain *domain;
 	u64 iova, phys, size, end;
 	int ret;
+
+	if (!data->nr_pages)
+		return -EINVAL;
 
 	/* Check for possible overflows that may have security implications */
 	if (check_shl_overflow(data->iov_pfn, VTD_PAGE_SHIFT, &iova))
@@ -468,6 +473,10 @@ static int iommu_domain_map(struct domain_map_data *data,
 	}
 	if (domain->mc.count < __pkvm_pgtable_max_pages(data->nr_pages)) {
 		ret = -ENOMEM;
+		if (need_mc_pages) {
+			*need_mc_pages = __pkvm_pgtable_max_pages(data->nr_pages);
+			ret = -E2BIG;
+		}
 		goto out_unlock;
 	}
 
@@ -484,7 +493,7 @@ out_put_domain:
 
 int pkvm_iommu_domain_map(struct domain_map_data *in, struct domain_map_data *out)
 {
-	int ret = iommu_domain_map(in, NULL);
+	int ret = iommu_domain_map(in, NULL, NULL);
 
 	*out = *in;
 	return ret;
@@ -575,6 +584,21 @@ static struct dmar_domain *get_guest_iommu_domain(struct pkvm_vm *vm)
 		return ERR_PTR(-EPERM);
 	}
 	return domain;
+}
+
+int pkvm_guest_iommu_domain_get_iova_bits(struct pkvm_vm *vm)
+{
+	struct dmar_domain *domain = get_guest_iommu_domain(vm);
+	int ret;
+
+	if (IS_ERR(domain))
+		return PTR_ERR(domain);
+
+	pkvm_spin_lock(&domain->lock);
+	ret = domain->agaw < 0 ? -ENODEV : domain->gaw;
+	pkvm_spin_unlock(&domain->lock);
+	__pkvm_put_iommu_domain(domain);
+	return ret;
 }
 
 /* The caller holds a reference to the VM-owned domain. */
@@ -777,5 +801,159 @@ int pkvm_guest_iommu_free_domain(struct pkvm_vm *vm, struct pkvm_memcache *mc)
 	if (!ret)
 		vm->dma_domain = NULL;
 
+	return ret;
+}
+
+/* Bound the number of pages processed by a guest DMA map or unmap hypercall. */
+#define PKVM_GUEST_DMA_MAX_PAGES	64UL
+
+int pkvm_guest_iommu_refill_memcache(u64 vm_handle, struct pkvm_memcache *host_mc)
+{
+	struct pkvm_memcache incoming = { 0 };
+	struct dmar_domain *domain;
+	struct pkvm_vm *vm;
+	void *page;
+	int ret = -EINVAL;
+
+	if (vm_handle > INT_MAX ||
+	    host_mc->count > __pkvm_pgtable_max_pages(PKVM_GUEST_DMA_MAX_PAGES))
+		return -EINVAL;
+	vm = pkvm_get_vm(vm_handle);
+	if (!vm)
+		return -EINVAL;
+	if (!pkvm_is_protected_vm(&vm->kvm) || !vm->dma_domain)
+		goto put_vm;
+
+	domain = __pkvm_get_iommu_domain(vm->dma_domain->pgd);
+	if (!domain)
+		goto put_vm;
+	if (domain->owner_vm != vm) {
+		ret = -EPERM;
+		goto put_domain;
+	}
+
+	/* DMA tables belonging to a guest remain private to hyp. */
+	host_mc->flags &= ~PKVM_MC_DONATE_SHARE_RO;
+	ret = pkvm_refill_memcache(&incoming, host_mc->count, host_mc);
+
+	/* Donation takes ownership locks; merge only after dropping them. */
+	pkvm_spin_lock(&domain->lock);
+	while ((page = pop_pkvm_memcache_page(&incoming, pkvm_phys_to_virt)))
+		push_pkvm_memcache_page(&domain->mc, page, pkvm_virt_to_phys);
+	pkvm_spin_unlock(&domain->lock);
+	/* Keep successfully donated pages even if a later donation failed. */
+put_domain:
+	__pkvm_put_iommu_domain(domain);
+put_vm:
+	pkvm_put_vm(vm);
+	return ret;
+}
+
+int pkvm_guest_iommu_domain_map(struct pkvm_vm *vm, u64 iova, u64 gpa, u64 size,
+				u64 prot, u64 *mapped,
+				unsigned long *need_mc_pages)
+{
+	struct domain_map_data d = { 0 };
+	unsigned long phys;
+	unsigned long pinned_size;
+	int ret;
+
+	*mapped = 0;
+	*need_mc_pages = 0;
+
+	if (!size || !IS_ALIGNED(iova | gpa | size, VTD_PAGE_SIZE) ||
+	    iova + size < iova || gpa + size < gpa)
+		return -EINVAL;
+
+	/* We accept IOMMU_CACHE, because ordinary DMA on x86 is coherent. */
+	if (!(prot & (IOMMU_READ | IOMMU_WRITE)) ||
+	    (prot & ~(IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE)))
+		return -EINVAL;
+
+	/* Must be protected guest domain */
+	if (!vm->dma_domain)
+		return -ENODEV;
+
+	size = min_t(u64, size, PKVM_GUEST_DMA_MAX_PAGES * VTD_PAGE_SIZE);
+	ret = pkvm_guest_use_dma(vm, gpa, size, &phys, &pinned_size);
+	if (ret)
+		return ret;
+
+	d.pgd_gpa = pkvm_virt_to_host_gpa(vm->dma_domain->pgd);
+	d.iov_pfn = iova >> VTD_PAGE_SHIFT;
+	d.phys_pfn = phys >> VTD_PAGE_SHIFT;
+	if (prot & IOMMU_READ)
+		d.prot |= DMA_PTE_READ;
+	if (prot & IOMMU_WRITE)
+		d.prot |= DMA_PTE_WRITE;
+	d.nr_pages = pinned_size >> VTD_PAGE_SHIFT;
+	ret = iommu_domain_map(&d, vm, need_mc_pages);
+	if (ret)
+		pkvm_guest_unuse_dma(phys, pinned_size);
+	else
+		*mapped = pinned_size;
+
+	return ret;
+}
+
+/* Caller holds domain->lock. Guest domains use 4 KiB leaves. */
+static int guest_unmap_pages(struct dmar_domain *domain, u64 iova, u64 size,
+			    u64 *unmapped)
+{
+	unsigned long start_pfn = iova >> VTD_PAGE_SHIFT;
+	unsigned long max_pfn = DOMAIN_MAX_PFN(domain->gaw);
+	struct dma_pte *pte = NULL;
+	unsigned long nr_pages, pages;
+	int level, ret = -ENOENT;
+
+	if (start_pfn > max_pfn)
+		return -EINVAL;
+
+	nr_pages = min_t(u64, size >> VTD_PAGE_SHIFT, PKVM_GUEST_DMA_MAX_PAGES);
+	nr_pages = min(nr_pages, max_pfn - start_pfn + 1);
+	for (pages = 0; pages < nr_pages; pages++) {
+		if (!pte || first_pte_in_page(pte))
+			pte = dma_pfn_level_pte(domain, start_pfn + pages, 1, &level);
+		if (!pte || !dma_pte_present(pte))
+			break;
+		if (dma_pte_superpage(pte)) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		pte++;
+	}
+	if (!pages)
+		return ret;
+
+	domain_unmap(domain, start_pfn, start_pfn + pages - 1, NULL);
+	*unmapped = nrpages_to_size(pages);
+	return 0;
+}
+
+int pkvm_guest_iommu_domain_unmap(struct pkvm_vm *vm, u64 iova, u64 size,
+				  u64 *unmapped)
+{
+	struct dmar_domain *domain;
+	int ret;
+
+	*unmapped = 0;
+	if (!size || !IS_ALIGNED(iova | size, VTD_PAGE_SIZE) ||
+	    iova + size < iova)
+		return -EINVAL;
+	if (!vm->dma_domain)
+		return -ENODEV;
+
+	domain = __pkvm_get_iommu_domain(vm->dma_domain->pgd);
+	if (!domain)
+		return -ENODEV;
+	pkvm_spin_lock(&domain->lock);
+	if (domain->owner_vm != vm)
+		ret = -EPERM;
+	else if (domain->agaw < 0)
+		ret = -ENODEV;
+	else
+		ret = guest_unmap_pages(domain, iova, size, unmapped);
+	pkvm_spin_unlock(&domain->lock);
+	__pkvm_put_iommu_domain(domain);
 	return ret;
 }

@@ -2018,3 +2018,138 @@ void pkvm_host_unuse_dma(unsigned long phys, unsigned long size)
 unlock:
 	pkvm_host_mmu_unlock();
 }
+
+/**
+ * pkvm_guest_use_dma() - Pin a physically contiguous run of guest pages for DMA.
+ * @vm: Protected VM that owns the pages.
+ * @gpa: Page-aligned guest physical address of the first page.
+ * @size: Nonzero, page-aligned length of the requested range in bytes.
+ * @phys_start: Receives the host physical address backing @gpa.
+ * @pinned_size: Receives the length of the pinned run in bytes.
+ *
+ * Pin pages in %PKVM_PAGE_OWNED or %PKVM_PAGE_SHARED_OWNED state after
+ * checking their host ownership metadata. Stop at a host physical address
+ * discontinuity or the end of the first host memblock region.
+ *
+ * Return: 0 on success, including a run shorter than @size. On error, undo
+ * any pins acquired by this call, set @phys_start to %INVALID_PAGE and
+ * @pinned_size to zero, and return a negative error code.
+ */
+int pkvm_guest_use_dma(struct pkvm_vm *vm, unsigned long gpa,
+		       unsigned long size, unsigned long *phys_start,
+		       unsigned long *pinned_size)
+{
+	const struct pkvm_pgtable_ops *ops = vm->mmu.pgt_ops;
+	enum pkvm_page_state guest_state, host_state;
+	struct pkvm_page *page;
+	u64 pte;
+	int level, ret;
+	unsigned long addr;
+	unsigned long phys;
+
+	*phys_start = INVALID_PAGE;
+	*pinned_size = 0;
+
+	if (!pkvm_is_protected_vm(&vm->kvm) ||
+	    !is_valid_addr_range(gpa, size, true) ||
+	    gpa >= pkvm_pgtable_max_size(&vm->mmu))
+		return -EINVAL;
+
+	pkvm_host_mmu_lock();
+	pkvm_guest_mmu_lock(vm);
+
+	for (addr = gpa; addr < gpa + size; addr += PAGE_SIZE) {
+		ret = pkvm_pgtable_lookup(&vm->mmu, addr, &pte, &level);
+		if (ret)
+			break;
+
+		ret = -EPERM;
+		if (!ops->pte_present(&pte))
+			break;
+
+		guest_state = ops->pte_pgstate(&pte);
+		if (guest_state == PKVM_PAGE_OWNED)
+			host_state = PKVM_PAGE_NONE;
+		else if (guest_state == PKVM_PAGE_SHARED_OWNED)
+			host_state = PKVM_PAGE_SHARED_BORROWED;
+		else
+			break;
+
+		/* Include the offset within a potentially huge guest mapping. */
+		phys = ops->pte_to_phys(&pte) +
+		       (addr & ~ops->level_to_mask(level));
+
+		if (*phys_start == INVALID_PAGE) {
+			struct range region;
+
+			if (!pkvm_find_addr_range(phys, &region)) {
+				ret = -EINVAL;
+				break;
+			}
+
+			/* Unpin validates the whole run against one memblock region. */
+			size = min_t(u64, size, region.end - phys + 1);
+			size = round_down(size, PAGE_SIZE);
+			*phys_start = phys;
+		} else if (phys != *phys_start + *pinned_size) {
+			/* Underlying range is not physically contiguous anymore, stop here */
+			ret = 0;
+			break;
+		}
+
+		ret = check_host_mem_pgstate(phys, PAGE_SIZE, host_state,
+					     PKVM_ID_GUEST, false);
+		if (ret)
+			break;
+
+		page = pkvm_phys_to_page(phys);
+		if (page->refcount == USHRT_MAX) {
+			ret = -EOVERFLOW;
+			break;
+		}
+		pkvm_page_ref_inc(page);
+
+		*pinned_size += PAGE_SIZE;
+	}
+
+	if (ret) {
+		while (*pinned_size) {
+			*pinned_size -= PAGE_SIZE;
+			page = pkvm_phys_to_page(*phys_start + *pinned_size);
+			pkvm_page_ref_dec(page);
+		}
+		*phys_start = INVALID_PAGE;
+	}
+
+	pkvm_guest_mmu_unlock(vm);
+	pkvm_host_mmu_unlock();
+
+	return ret;
+}
+
+/**
+ * pkvm_guest_unuse_dma() - Release DMA pins on a contiguous run of guest pages.
+ * @phys: Page-aligned host physical address of the first page to unpin.
+ * @size: Nonzero, page-aligned length of the run in bytes.
+ *
+ * Drop one reference per page acquired by pkvm_guest_use_dma(). If a DMA
+ * mapping was installed for these pins, the caller must remove it and
+ * complete IOMMU invalidation before releasing the pins.
+ */
+void pkvm_guest_unuse_dma(unsigned long phys, unsigned long size)
+{
+	if (WARN_ON_ONCE(!is_valid_addr_range(phys, size, true)))
+		return;
+
+	pkvm_host_mmu_lock();
+	if (WARN_ON_ONCE(check_host_mem_pgstate_mask(phys, size,
+						     BIT(PKVM_PAGE_NONE) |
+						     BIT(PKVM_PAGE_SHARED_BORROWED),
+						     PKVM_ID_GUEST, false)))
+		goto unlock;
+
+	for_each_pkvm_page(page, phys, size)
+		pkvm_page_ref_dec(page);
+unlock:
+	pkvm_host_mmu_unlock();
+}

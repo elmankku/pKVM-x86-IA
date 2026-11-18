@@ -106,6 +106,7 @@ PKVM_HC_INOUT(iommu_domain_map)
 PKVM_HC(iommu_domain_unmap)
 PKVM_HC(iommu_domain_flush)
 PKVM_HC_IN(iommu_modify_irte)
+PKVM_HC_INOUT(vm_iommu_refill_memcache)
 #endif
 
 /* device hypercalls */

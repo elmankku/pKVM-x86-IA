@@ -1338,6 +1338,9 @@ int domain_map(struct dmar_domain *domain, unsigned long iov_pfn,
 	       unsigned long phys_pfn, unsigned long nr_pages,
 	       int prot, gfp_t gfp);
 
+struct dma_pte *dma_pfn_level_pte(struct dmar_domain *domain, unsigned long pfn,
+				 int level, int *large_page);
+
 void domain_unmap(struct dmar_domain *domain, unsigned long start_pfn,
 		  unsigned long last_pfn, struct iommu_pages_list *freelist);
 

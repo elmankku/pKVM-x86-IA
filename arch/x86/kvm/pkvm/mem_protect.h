@@ -4,6 +4,8 @@
 
 #include <linux/log2.h>
 
+struct pkvm_vm;
+
 /**
  * enum pkvm_page_state - Track how a page is owned and mapped among page tables
  * @PKVM_PAGE_OWNED:		The page is mapped in this page table [*] and
@@ -108,5 +110,9 @@ int pkvm_guest_unshare_host(struct kvm_vcpu *vcpu, unsigned long gpa,
 			    unsigned long size, unsigned long *need_mc_pages);
 int pkvm_host_use_dma(unsigned long phys, unsigned long size);
 void pkvm_host_unuse_dma(unsigned long phys, unsigned long size);
+int pkvm_guest_use_dma(struct pkvm_vm *vm, unsigned long gpa,
+		       unsigned long size, unsigned long *phys_start,
+		       unsigned long *pinned_size);
+void pkvm_guest_unuse_dma(unsigned long phys, unsigned long size);
 
 #endif /* __PKVM_X86_MEM_PROTECT_H */
