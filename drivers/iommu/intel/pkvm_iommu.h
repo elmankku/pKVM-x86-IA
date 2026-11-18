@@ -31,6 +31,7 @@ struct intel_iommu;
 struct dmar_domain;
 struct device_domain_info;
 struct irte;
+struct pkvm_vm;
 
 #ifdef CONFIG_PKVM_INTEL
 extern u16 pkvm_sym(satc_devs)[];
@@ -191,13 +192,15 @@ bool is_dev_in_satc(u16 bdf);
 bool pkvm_iommu_paging_structure_coherency(void);
 
 struct dmar_domain *pkvm_alloc_iommu_domain(struct alloc_domain_data *data,
-					    bool need_iotlb_sync_map);
+					    bool need_iotlb_sync_map,
+					    struct pkvm_vm *owner);
 struct dmar_domain *pkvm_get_iommu_domain(u64 pgd_gpa,
 					  struct intel_iommu *iommu, u16 *did);
 struct dmar_domain *pkvm_get_iommu_domain_noref(void *pgd, u16 did);
 void pkvm_put_iommu_domain(struct dmar_domain *domain,
 			   struct intel_iommu *iommu);
-int pkvm_free_iommu_domain(u64 pgd_gpa, struct pkvm_memcache *teardown_mc);
+int pkvm_free_iommu_domain(u64 pgd_gpa, struct pkvm_memcache *teardown_mc,
+			   struct pkvm_vm *owner);
 
 struct cache_tag *pkvm_alloc_cache_tag(void);
 void pkvm_free_cache_tag(struct cache_tag *cache_tag);
@@ -221,6 +224,11 @@ int pkvm_iommu_domain_map(struct domain_map_data *in, struct domain_map_data *ou
 int pkvm_iommu_domain_unmap(u64 pgd_gpa, u64 start_pfn, u64 last_pfn);
 int pkvm_iommu_domain_flush(u64 pgd_gpa, u64 start, u64 last, bool ih);
 int pkvm_iommu_modify_irte(struct modify_irte_data *data);
+
+int pkvm_guest_iommu_configure_domain(struct pkvm_vm *vm,
+				    struct intel_iommu *iommu);
+int pkvm_guest_iommu_init_domain(struct pkvm_vm *vm, phys_addr_t pgd_pa);
+int pkvm_guest_iommu_free_domain(struct pkvm_vm *vm, struct pkvm_memcache *mc);
 
 /*
  * Return value from a pKVM MMIO register validator meaning "this offset is not
