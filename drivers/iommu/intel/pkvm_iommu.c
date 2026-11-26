@@ -28,6 +28,75 @@ static int intel_pkvm_fill_assignment_data(struct device *dev,
 	return 0;
 }
 
+static int pkvm_host_restore_rid_pasid(struct device *dev,
+				       struct device_domain_info *info)
+{
+	struct dmar_domain *domain = info->domain;
+	struct intel_iommu *iommu = info->iommu;
+	int flags = 0;
+
+	if (!info->domain_attached)
+		return 0;
+	if (!domain)
+		return intel_pasid_setup_pass_through(iommu, dev, IOMMU_NO_PASID);
+	if (intel_domain_is_ss_paging(domain))
+		return intel_pasid_setup_second_level(iommu, domain, dev,
+						    IOMMU_NO_PASID);
+	if (!intel_domain_is_fs_paging(domain))
+		return -EOPNOTSUPP;
+
+	if (agaw_to_level(domain->agaw) == 5)
+		flags |= PASID_FLAG_FL5LP;
+	if (domain->force_snooping)
+		flags |= PASID_FLAG_PAGE_SNOOP;
+
+	return intel_pasid_setup_first_level(iommu, dev,
+					    virt_to_phys(domain->pgd), IOMMU_NO_PASID,
+					    domain_id_iommu(domain, iommu), flags);
+}
+
+static int pkvm_host_restore_sm_context(struct device *dev,
+					struct device_domain_info *info)
+{
+	struct intel_iommu *iommu = info->iommu;
+	struct context_entry *context;
+	struct pasid_dir_entry *dir;
+	struct pasid_entry *pte;
+	bool mapped;
+	int ret;
+
+	spin_lock(&iommu->lock);
+	context = iommu_context_addr(iommu, info->bus, info->devfn, 0);
+	if (context && context_present(context)) {
+		/* An untouched host context, or a previous restoration attempt. */
+		dir = info->pasid_table->table;
+		pte = get_pasid_table_from_pde(&dir[IOMMU_NO_PASID >> PASID_PDE_SHIFT]);
+		if (pte)
+			pte += IOMMU_NO_PASID & PASID_PTE_MASK;
+		mapped = pte && pasid_pte_is_present(pte);
+		spin_unlock(&iommu->lock);
+		if (mapped)
+			return 0;
+	} else {
+		spin_unlock(&iommu->lock);
+
+		/* Reclaim returned the old hierarchy to the host. */
+		intel_pasid_free_table(dev);
+		ret = intel_pasid_alloc_table(dev);
+		if (ret)
+			return ret;
+
+		ret = device_pasid_table_setup(dev, info->bus, info->devfn);
+		if (ret) {
+			intel_pasid_free_table(dev);
+			return ret;
+		}
+	}
+
+	/* Retain the hyp-owned hierarchy if RID_PASID setup fails. */
+	return pkvm_host_restore_rid_pasid(dev, info);
+}
+
 /*
  * Caller holds the IOMMU group mutex and has completed reclaim (or confirmed
  * no assignment remains). Keep the device quiescent through restoration.
@@ -36,7 +105,6 @@ static int intel_pkvm_restore_dma_context(struct device *dev)
 {
 	struct device_domain_info *info;
 	phys_addr_t pgd = 0;
-	u16 did = FLPT_DEFAULT_DID;
 
 	if (!dev->iommu || !dev->iommu->iommu_dev ||
 	    dev->iommu->iommu_dev->ops != &intel_iommu_ops)
@@ -45,10 +113,13 @@ static int intel_pkvm_restore_dma_context(struct device *dev)
 	info = dev_iommu_priv_get(dev);
 	if (!info || !info->iommu)
 		return -ENODEV;
-	if (sm_supported(info->iommu) || dev_is_real_dma_subdevice(dev))
+	if (dev_is_real_dma_subdevice(dev))
 		return -EOPNOTSUPP;
 
-	/* A host blocking domain needs the context to remain absent. */
+	if (sm_supported(info->iommu))
+		return pkvm_host_restore_sm_context(dev, info);
+
+	/* A legacy host blocking domain needs the context to remain absent. */
 	if (!info->domain_attached)
 		return 0;
 
@@ -57,10 +128,8 @@ static int intel_pkvm_restore_dma_context(struct device *dev)
 		if (!intel_domain_is_ss_paging(info->domain))
 			return -EOPNOTSUPP;
 		pgd = virt_to_phys(info->domain->pgd);
-		did = domain_id_iommu(info->domain, info->iommu);
 	}
 
-	/* Replay the binding; the host domain and DID are still attached. */
 	return pkvm_context_mapping(info->iommu, info, info->bus, info->devfn,
 				    pgd);
 }
@@ -353,6 +422,23 @@ int pkvm_pasid_setup_sl(struct device_domain_info *info, phys_addr_t ssptptr,
 	}
 	spin_unlock(&iommu->lock);
 
+	return ret;
+}
+
+int pkvm_pasid_setup_pgsnp(struct device_domain_info *info, u32 pasid)
+{
+	struct intel_iommu *iommu = info->iommu;
+	int ret;
+
+	spin_lock(&iommu->lock);
+	ret = pkvm_hypercall(iommu_pasid_setup_pgsnp, iommu->reg_phys,
+			     PCI_DEVID(info->bus, info->devfn), pasid,
+			     info->ats_qdep);
+	spin_unlock(&iommu->lock);
+
+	if (ret)
+		pr_err("iommu%d: %s failed(err=%d)\n", iommu->seq_id, __func__,
+		       ret);
 	return ret;
 }
 

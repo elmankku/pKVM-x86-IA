@@ -236,7 +236,11 @@ static int iommu_set_sm_ce(struct set_sm_ce_data *data)
 
 int pkvm_iommu_set_sm_ce(struct set_sm_ce_data *in, struct set_sm_ce_data *out)
 {
-	int ret = iommu_set_sm_ce(in);
+	int ret = pkvm_device_host_access_begin(PCI_DEVID(in->bus, in->devfn));
+	if (!ret) {
+		ret = iommu_set_sm_ce(in);
+		pkvm_device_host_access_end();
+	}
 
 	*out = *in;
 	return ret;
@@ -328,7 +332,11 @@ put_domain:
 
 int pkvm_iommu_pasid_setup_fl(struct pasid_setup_fl_data *in, struct pasid_setup_fl_data *out)
 {
-	int ret = iommu_pasid_setup_fl(in);
+	int ret = pkvm_device_host_access_begin(PCI_DEVID(in->bus, in->devfn));
+	if (!ret) {
+		ret = iommu_pasid_setup_fl(in);
+		pkvm_device_host_access_end();
+	}
 
 	*out = *in;
 	return ret;
@@ -386,13 +394,17 @@ static int iommu_pasid_setup_sl(struct pasid_setup_sl_data *data)
 
 int pkvm_iommu_pasid_setup_sl(struct pasid_setup_sl_data *in, struct pasid_setup_sl_data *out)
 {
-	int ret = iommu_pasid_setup_sl(in);
+	int ret = pkvm_device_host_access_begin(PCI_DEVID(in->bus, in->devfn));
+	if (!ret) {
+		ret = iommu_pasid_setup_sl(in);
+		pkvm_device_host_access_end();
+	}
 
 	*out = *in;
 	return ret;
 }
 
-int pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
+static int iommu_pasid_teardown(struct pasid_teardown_data *data)
 {
 	struct intel_iommu *iommu = iommu_from_phys(data->phys);
 	struct device_domain_info info = { 0 };
@@ -420,6 +432,102 @@ int pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
 		pkvm_put_iommu_domain(domain, iommu);
 
 	return 0;
+}
+
+int pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data)
+{
+	int ret = pkvm_device_host_access_begin(PCI_DEVID(data->bus, data->devfn));
+	if (!ret) {
+		ret = iommu_pasid_teardown(data);
+		pkvm_device_host_access_end();
+	}
+
+	return ret;
+}
+
+struct pasid_entry *pkvm_pasid_get_pte(struct pasid_dir_entry *dir, u32 pasid)
+{
+	struct pasid_entry *table;
+	struct pasid_entry *pte;
+
+	unsigned int dir_index = pasid >> PASID_PDE_SHIFT; /* pasid / 64 */
+	unsigned int table_index = pasid & PASID_PTE_MASK; /* pasid % 64 */
+
+	table = get_pasid_table_from_pde(&dir[dir_index]);
+	if (!table) {
+		/* Directory entry is not present. */
+		return NULL;
+	}
+
+	pte = &table[table_index];
+	if (!pasid_pte_is_present(pte)) {
+		/* Table exists, but this PASID has no binding. */
+		return NULL;
+	}
+
+	return pte;
+}
+
+static int iommu_pasid_setup_pgsnp(struct intel_iommu *iommu,
+				   struct pkvm_device *dev, u32 pasid)
+{
+	struct pasid_table *table;
+	struct pasid_entry *pte;
+	int ret = -ENODEV;
+	u16 did, pgtt;
+
+	pkvm_spin_lock(&iommu->lock);
+	table = intel_pasid_get_table(dev);
+	if (!table || pasid >= table->max_pasid)
+		goto unlock;
+
+	/* Only update an existing binding; never allocate a PASID table. */
+	pte = pkvm_pasid_get_pte(table->table, pasid);
+	if (!pte)
+		goto unlock;
+
+	pgtt = pasid_pte_get_pgtt(pte);
+	if (pgtt != PASID_ENTRY_PGTT_FL_ONLY &&
+	    pgtt != PASID_ENTRY_PGTT_NESTED) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	pasid_set_pgsnp(pte);
+	did = pasid_get_domain_id(pte);
+	intel_pasid_flush_present(iommu, dev, pasid, did, pte);
+	ret = 0;
+unlock:
+	pkvm_spin_unlock(&iommu->lock);
+	return ret;
+}
+
+int pkvm_iommu_pasid_setup_pgsnp(u64 phys, u16 bdf, u32 pasid, u8 ats_qdep)
+{
+	struct intel_iommu *iommu = iommu_from_phys(phys);
+	struct device_domain_info info = { 0 };
+	struct pkvm_device dev = { .info = &info };
+	int ret;
+
+	if (!iommu || iommu->reg_phys != phys || !sm_supported(iommu))
+		return -EINVAL;
+	if (!ecap_sc_support(iommu->ecap))
+		return -EOPNOTSUPP;
+	if (ats_qdep > PCI_ATS_MAX_QDEP)
+		return -EINVAL;
+
+	info.bus = PCI_BUS_NUM(bdf);
+	info.devfn = bdf & 0xff;
+	info.iommu = iommu;
+	info.ats_qdep = ats_qdep;
+
+	ret = pkvm_device_host_access_begin(bdf);
+	if (ret)
+		return ret;
+
+	ret = iommu_pasid_setup_pgsnp(iommu, &dev, pasid);
+	pkvm_device_host_access_end();
+	return ret;
 }
 
 static int __validate_domain_params(struct intel_iommu *iommu, struct alloc_domain_data *data)

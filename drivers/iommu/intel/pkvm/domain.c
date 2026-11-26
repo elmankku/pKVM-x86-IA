@@ -184,11 +184,14 @@ static int iommu_domain_get_did(struct intel_iommu *iommu,
 	return did;
 }
 
-static bool iommu_domain_has_did(struct intel_iommu *iommu,
-				 struct dmar_domain *domain, u16 did)
+bool pkvm_iommu_domain_has_did(struct intel_iommu *iommu,
+			       struct dmar_domain *domain, u16 did)
 {
 	struct iommu_domain_info *info = &domain->iommu_info[iommu->idx];
 	bool matches;
+
+	if (domain == &pt_domain)
+		return did == FLPT_DEFAULT_DID;
 
 	pkvm_spin_lock(&iommu->did_lock);
 	matches = info->refcnt && info->did == did;
@@ -658,9 +661,6 @@ int pkvm_guest_iommu_attach_device(struct pkvm_vm *vm, u16 bdf,
 		return -EINVAL;
 	}
 
-	if (sm_supported(iommu))
-		return -EOPNOTSUPP;
-
 	domain = get_guest_iommu_domain(vm);
 	if (IS_ERR(domain))
 		return PTR_ERR(domain);
@@ -679,7 +679,7 @@ int pkvm_guest_iommu_attach_device(struct pkvm_vm *vm, u16 bdf,
 	if (!iommu_domain_compatible(iommu, domain))
 		ret = -EINVAL;
 	else
-		ret = pkvm_iommu_replace_lm_context(domain, iommu, did, bdf);
+		ret = pkvm_iommu_replace_context(domain, iommu, did, bdf);
 	pkvm_spin_unlock(&domain->lock);
 	if (ret)
 		goto put_binding;
@@ -694,6 +694,37 @@ put_binding:
 	return ret;
 }
 
+static int guest_check_context(struct device_domain_info *info,
+			       struct dmar_domain *domain)
+{
+	struct context_entry *context;
+	phys_addr_t root;
+	u16 did;
+
+	context = iommu_context_addr(info->iommu, info->bus, info->devfn, 0);
+	if (!context || !context_present(context))
+		return -ENOENT;
+
+	if (sm_supported(info->iommu)) {
+		struct pasid_dir_entry *dir = phys_to_virt(context->lo & VTD_PAGE_MASK);
+		struct pasid_entry *pte = pkvm_pasid_get_pte(dir, IOMMU_NO_PASID);
+
+		if (!pte || pasid_pte_get_pgtt(pte) != PASID_ENTRY_PGTT_SL_ONLY)
+			return -EPERM;
+		did = pasid_get_domain_id(pte);
+		root = pasid_get_slptr(pte);
+	} else {
+		did = context_domain_id(context);
+		root = context->lo & VTD_PAGE_MASK;
+	}
+
+	if (root != __pkvm_pa(domain->pgd) ||
+	    !pkvm_iommu_domain_has_did(info->iommu, domain, did))
+		return -EPERM;
+
+	return 0;
+}
+
 /* Caller holds devices_lock; host context changes cannot race this sequence. */
 int pkvm_guest_iommu_detach_device(struct pkvm_vm *vm, u16 bdf,
 				   void *platform_data)
@@ -703,9 +734,8 @@ int pkvm_guest_iommu_detach_device(struct pkvm_vm *vm, u16 bdf,
 		.iommu = iommu, .bus = PCI_BUS_NUM(bdf), .devfn = bdf & 0xff,
 	};
 	struct dmar_domain *domain;
-	struct dmar_domain *binding;
-	struct context_entry *context;
-	int ret = 0;
+	struct dmar_domain *pasid_domain = NULL, *ce_domain;
+	int ret;
 
 	if (!iommu) {
 		pkvm_err("%s: Invalid IOMMU\n", __func__);
@@ -715,28 +745,46 @@ int pkvm_guest_iommu_detach_device(struct pkvm_vm *vm, u16 bdf,
 	domain = get_guest_iommu_domain(vm);
 	if (IS_ERR(domain))
 		return PTR_ERR(domain);
-	if (sm_supported(iommu)) {
-		ret = -EOPNOTSUPP;
-		goto put_domain;
-	}
 
 	pkvm_spin_lock(&domain->lock);
 	pkvm_spin_lock(&iommu->lock);
-	context = iommu_context_addr(iommu, info.bus, info.devfn, 0);
-	/* Allow a teardown retry after the context was already cleared. */
-	if (context && context_present(context) &&
-	    (!iommu_domain_has_did(iommu, domain, context_domain_id(context)) ||
-	     (context->lo & VTD_PAGE_MASK) != __pkvm_pa(domain->pgd)))
-		ret = -EPERM;
+	ret = guest_check_context(&info, domain);
 	pkvm_spin_unlock(&iommu->lock);
-
-	if (!ret) {
-		domain_context_clear_one(&info, info.bus, info.devfn, &binding);
-		if (binding)
-			pkvm_put_iommu_domain(binding, iommu);
+	if (ret) {
+		/* A completely cleared context has already been reclaimed. */
+		if (ret == -ENOENT)
+			ret = 0;
+		goto unlock_domain;
 	}
+
+	if (sm_supported(iommu)) {
+		struct pkvm_device dev = { .info = &info };
+		intel_pasid_tear_down_entry(iommu, &dev, IOMMU_NO_PASID, false,
+					    &pasid_domain);
+	}
+
+	domain_context_clear_one(&info, info.bus, info.devfn, &ce_domain);
+
+	/*
+	 * The guest binding and context have been invalidated. With CM=1,
+	 * invalidate cached non-present PASID entries under reserved DID 0
+	 * and their dependent IOTLB entries.
+	 *
+	 * PASID pages have already been returned to the host. The caller must
+	 * have quiesced the device and drained outstanding DMA and translation
+	 * walks, and must keep it quiescent until these invalidations complete.
+	 */
+	if (sm_supported(iommu) && cap_caching_mode(iommu->cap)) {
+		qi_flush_pasid_cache(iommu, 0, QI_PC_ALL_PASIDS, 0);
+		iommu->flush.flush_iotlb(iommu, 0, 0, 0, DMA_TLB_DSI_FLUSH);
+	}
+
+	if (pasid_domain)
+		pkvm_put_iommu_domain(pasid_domain, iommu);
+	if (ce_domain)
+		pkvm_put_iommu_domain(ce_domain, iommu);
+unlock_domain:
 	pkvm_spin_unlock(&domain->lock);
-put_domain:
 	__pkvm_put_iommu_domain(domain);
 	return ret;
 }

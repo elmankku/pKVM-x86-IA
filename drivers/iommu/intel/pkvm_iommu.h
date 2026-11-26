@@ -32,6 +32,7 @@ struct dmar_domain;
 struct device_domain_info;
 struct irte;
 struct pkvm_vm;
+struct pasid_dir_entry;
 
 #ifdef CONFIG_PKVM_INTEL
 extern u16 pkvm_sym(satc_devs)[];
@@ -130,6 +131,7 @@ int pkvm_pasid_setup_fl(struct device_domain_info *info, phys_addr_t fsptptr,
 			u32 pasid, int flags);
 int pkvm_pasid_setup_sl(struct device_domain_info *info, phys_addr_t ssptptr,
 			u32 pasid);
+int pkvm_pasid_setup_pgsnp(struct device_domain_info *info, u32 pasid);
 int pkvm_pasid_teardown(struct device_domain_info *info, u32 pasid);
 int pkvm_alloc_domain(struct device_domain_info *info, struct dmar_domain *domain);
 int pkvm_free_domain(struct dmar_domain *domain);
@@ -218,6 +220,8 @@ int pkvm_iommu_set_sm_ce(struct set_sm_ce_data *in, struct set_sm_ce_data *out);
 int pkvm_iommu_pasid_setup_fl(struct pasid_setup_fl_data *in, struct pasid_setup_fl_data *out);
 int pkvm_iommu_pasid_setup_sl(struct pasid_setup_sl_data *in, struct pasid_setup_sl_data *out);
 int pkvm_iommu_pasid_teardown(struct pasid_teardown_data *data);
+int pkvm_iommu_pasid_setup_pgsnp(u64 phys, u16 bdf, u32 pasid, u8 ats_qdep);
+struct pasid_entry *pkvm_pasid_get_pte(struct pasid_dir_entry *dir, u32 pasid);
 int pkvm_iommu_alloc_domain(struct alloc_domain_data *data);
 int pkvm_iommu_free_domain(u64 pgd_gpa, struct pkvm_memcache *mc);
 int pkvm_iommu_domain_map(struct domain_map_data *in, struct domain_map_data *out);
@@ -225,9 +229,12 @@ int pkvm_iommu_domain_unmap(u64 pgd_gpa, u64 start_pfn, u64 last_pfn);
 int pkvm_iommu_domain_flush(u64 pgd_gpa, u64 start, u64 last, bool ih);
 int pkvm_iommu_modify_irte(struct modify_irte_data *data);
 
+bool pkvm_iommu_domain_has_did(struct intel_iommu *iommu,
+			       struct dmar_domain *domain, u16 did);
+
 /* Caller serializes context updates with devices_lock. */
-int pkvm_iommu_replace_lm_context(struct dmar_domain *domain,
-				  struct intel_iommu *iommu, u16 did, u16 bdf);
+int pkvm_iommu_replace_context(struct dmar_domain *domain,
+			       struct intel_iommu *iommu, u16 did, u16 bdf);
 int pkvm_guest_iommu_attach_device(struct pkvm_vm *vm, u16 bdf,
 				   union vm_device_assign_data pdata,
 				   void **platform_data);
@@ -298,6 +305,11 @@ static inline int pkvm_pasid_setup_fl(struct device_domain_info *info,
 }
 static inline int pkvm_pasid_setup_sl(struct device_domain_info *info,
 				      phys_addr_t ssptptr, u32 pasid)
+{
+	return -EOPNOTSUPP;
+}
+static inline int pkvm_pasid_setup_pgsnp(struct device_domain_info *info,
+					 u32 pasid)
 {
 	return -EOPNOTSUPP;
 }

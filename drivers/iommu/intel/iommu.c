@@ -1757,13 +1757,171 @@ out_unlock:
 }
 
 #ifdef __PKVM_HYP__
+/* FIXME: These should be moved to protected_guest.c or similar */
+static int pkvm_iommu_replace_sm_context(struct dmar_domain *domain,
+					 struct intel_iommu *iommu, u16 did,
+					 u16 bdf)
+{
+	struct device_domain_info info = {
+		.iommu = iommu,
+		.bus = PCI_BUS_NUM(bdf),
+		.devfn = bdf & 0xff,
+	};
+	struct pkvm_device dev = { .info = &info };
+	struct context_entry *context;
+	struct dmar_domain *old;
+	u16 old_did, old_pgtt;
+	void *old_pgd;
+	u32 pasid_limit, rid_pasid = IOMMU_NO_PASID;
+	struct pasid_entry *pte;
+	int ret;
+
+	if (!sm_supported(iommu))
+		return -EOPNOTSUPP;
+
+	spin_lock(&iommu->lock);
+	ret = -ENODEV;
+	if (!iommu->qi || !(iommu->vgsts & DMA_GSTS_TES))
+		goto unlock;
+
+	ret = -EINVAL;
+	if (!domain->owner_vm)
+		goto unlock;
+
+	ret = -ENODEV;
+	context = iommu_context_addr(iommu, info.bus, info.devfn, 0);
+	if (!context || !context_present(context))
+		goto unlock;
+
+	pkvm_populate_dev_info_from_ce(&info, context);
+	/*
+	 * MIP=0 encodes 32 pending invalidations (VT-d spec 6.5.2.5).
+	 * All ATS endpoints must accept this, possibly with backpressure.
+	 */
+	info.ats_qdep = 0;
+
+	/* Only SATC devices have a trusted Device-TLB isolation boundary. */
+	ret = -EOPNOTSUPP;
+	if (info.ats_enabled && !is_dev_in_satc(bdf))
+		goto unlock;
+	/* PRI must be disabled */
+	if (context->lo & BIT_ULL(4))
+		goto unlock;
+
+	/* Ensure RID_PASID is expected */
+	ret = -EINVAL;
+	if ((context->hi & GENMASK_ULL(19, 0)) != rid_pasid)
+		goto unlock;
+
+	struct pasid_dir_entry *dir = phys_to_virt(context->lo & VTD_PAGE_MASK);
+
+	/* There must be an existing entry without PASID */
+	ret = -ENOENT;
+	pte = pkvm_pasid_get_pte(dir, rid_pasid);
+	if (!pte)
+		goto unlock;
+
+	old_did = pasid_get_domain_id(pte);
+	old_pgtt = pasid_pte_get_pgtt(pte);
+
+	switch (old_pgtt) {
+	case PASID_ENTRY_PGTT_FL_ONLY:
+		fallthrough;
+	case PASID_ENTRY_PGTT_NESTED:
+		old_pgd = __pkvm_va(pasid_get_flptr(pte));
+		break;
+	case PASID_ENTRY_PGTT_SL_ONLY:
+		old_pgd = __pkvm_va(pasid_get_slptr(pte));
+		break;
+	default:
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+
+	old = pkvm_get_iommu_domain_noref(old_pgd, old_did);
+
+	/* Already assigned to another VM */
+	ret = -EBUSY;
+	if (old->owner_vm)
+		goto unlock;
+
+	/* The old DID must be valid */
+	ret = -EINVAL;
+	if (!pkvm_iommu_domain_has_did(iommu, old, old_did))
+		goto unlock;
+
+	/* Only RID_PASID binding is allowed */
+	pasid_limit = get_pasid_dir_size(context) << PASID_PDE_SHIFT;
+	for (u32 pasid = 0; pasid < pasid_limit; pasid++) {
+		if (pasid == rid_pasid)
+			continue;
+
+		if (pkvm_pasid_get_pte(dir, pasid)) {
+			ret = -EBUSY;
+			goto unlock;
+		}
+	}
+
+	/* Reserve new cache tag */
+	ret = cache_tag_assign_domain(domain, did, &dev, rid_pasid);
+	if (ret)
+		goto unlock;
+
+	/* Revoke existing PASID entry */
+	pasid_clear_present(pte);
+	__iommu_flush_cache(iommu, pte, sizeof(*pte));
+	qi_flush_pasid_cache(iommu, 0, QI_PC_GLOBAL, 0);
+	iommu->flush.flush_iotlb(iommu, 0, 0, 0, DMA_TLB_GLOBAL_FLUSH);
+
+	/* Re-program context disable PASIDE */
+	context->lo &= ~CONTEXT_PASIDE;
+	__iommu_flush_cache(iommu, context, sizeof(*context));
+	iommu->flush.flush_context(iommu, 0, bdf, DMA_CCMD_MASK_NOBIT,
+				   DMA_CCMD_DEVICE_INVL);
+	qi_flush_pasid_cache(iommu, 0, QI_PC_GLOBAL, 0);
+	iommu->flush.flush_iotlb(iommu, 0, 0, 0, DMA_TLB_GLOBAL_FLUSH);
+
+	/*
+	 * Drain the old RID_PASID translations before installing the guest
+	 * binding (VT-d spec 6.5.3.3). The cache tag above also tracks the
+	 * Device-TLB so subsequent guest unmaps invalidate it before unpinning.
+	 */
+	if (info.ats_enabled)
+		qi_flush_dev_iotlb(iommu, bdf, info.pfsid, info.ats_qdep,
+				   0, MAX_AGAW_PFN_WIDTH);
+
+	/* Set guest PASID entry */
+	pasid_clear_entry(pte);
+	pasid_set_domain_id(pte, did);
+	pasid_set_slptr(pte, virt_to_phys(domain->pgd));
+	pasid_set_address_width(pte, domain->agaw);
+	pasid_set_translation_type(pte, PASID_ENTRY_PGTT_SL_ONLY);
+	pasid_set_fault_enable(pte);
+	pasid_set_page_snoop(pte, !!ecap_smpwc(iommu->ecap));
+	if (domain->dirty_tracking)
+		pasid_set_ssade(pte);
+
+	pasid_set_present(pte);
+
+	__iommu_flush_cache(iommu, pte, sizeof(*pte));
+	qi_flush_pasid_cache(iommu, 0, QI_PC_GLOBAL, 0);
+	iommu->flush.flush_iotlb(iommu, 0, 0, 0, DMA_TLB_GLOBAL_FLUSH);
+
+	/* Release old binding's bookkeeping */
+	cache_tag_unassign_domain(old, old_did, &dev, rid_pasid);
+	pkvm_put_iommu_domain(old, iommu);
+unlock:
+	spin_unlock(&iommu->lock);
+	return ret;
+}
 /*
  * Replace an existing non-ATS host binding. Caller holds devices_lock and a
  * reference to both @domain and its @did on @iommu. Success transfers
  * both references to the new context.
  */
-int pkvm_iommu_replace_lm_context(struct dmar_domain *domain,
-				  struct intel_iommu *iommu, u16 did, u16 bdf)
+static int pkvm_iommu_replace_lm_context(struct dmar_domain *domain,
+					 struct intel_iommu *iommu, u16 did,
+					 u16 bdf)
 {
 	struct device_domain_info info = {
 		.iommu = iommu, .bus = PCI_BUS_NUM(bdf), .devfn = bdf & 0xff,
@@ -1817,11 +1975,25 @@ unlock:
 	spin_unlock(&iommu->lock);
 	return ret;
 }
+
+int pkvm_iommu_replace_context(struct dmar_domain *domain,
+			       struct intel_iommu *iommu, u16 did, u16 bdf)
+{
+	int ret;
+
+	if (sm_supported(iommu)) {
+		ret = pkvm_iommu_replace_sm_context(domain, iommu, did, bdf);
+	} else {
+		ret = pkvm_iommu_replace_lm_context(domain, iommu, did, bdf);
+	}
+
+	return ret;
+}
 #endif
 
 #ifndef __PKVM_HYP__
-static int domain_context_mapping_cb(struct pci_dev *pdev,
-				     u16 alias, void *opaque)
+	static int domain_context_mapping_cb(struct pci_dev *pdev, u16 alias,
+					     void *opaque)
 {
 	struct device_domain_info *info = dev_iommu_priv_get(&pdev->dev);
 	struct intel_iommu *iommu = info->iommu;
@@ -4310,10 +4482,13 @@ static bool intel_iommu_enforce_cache_coherency_fs(struct iommu_domain *domain)
 	if (!domain_support_force_snooping(dmar_domain))
 		return false;
 
+	list_for_each_entry(info, &dmar_domain->devices, link) {
+		if (intel_pasid_setup_page_snoop_control(info->iommu, info->dev,
+							 IOMMU_NO_PASID))
+			return false;
+	}
 	dmar_domain->force_snooping = true;
-	list_for_each_entry(info, &dmar_domain->devices, link)
-		intel_pasid_setup_page_snoop_control(info->iommu, info->dev,
-						     IOMMU_NO_PASID);
+
 	return true;
 }
 

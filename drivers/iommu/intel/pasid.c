@@ -422,7 +422,6 @@ static void pasid_flush_caches(struct intel_iommu *iommu,
 	}
 }
 
-#ifndef __PKVM_HYP__
 /*
  * This function is supposed to be used after caller updates the fields
  * except for the SSADE and P bit of a pasid table entry. It does the
@@ -431,10 +430,13 @@ static void pasid_flush_caches(struct intel_iommu *iommu,
  * - Flush the caches per Table 28 ”Guidance to Software for Invalidations“
  *   of VT-d spec 5.0.
  */
-static void intel_pasid_flush_present(struct intel_iommu *iommu,
-				      struct device *dev,
-				      u32 pasid, u16 did,
-				      struct pasid_entry *pte)
+void intel_pasid_flush_present(struct intel_iommu *iommu,
+#ifndef __PKVM_HYP__
+			       struct device *dev,
+#else
+			       struct pkvm_device *dev,
+#endif
+			       u32 pasid, u16 did, struct pasid_entry *pte)
 {
 	if (!ecap_coherent(iommu->ecap))
 		clflush_cache_range(pte, sizeof(*pte));
@@ -455,7 +457,6 @@ static void intel_pasid_flush_present(struct intel_iommu *iommu,
 
 	devtlb_invalidation_with_pasid(iommu, dev, pasid);
 }
-#endif /* !__PKVM_HYP__ */
 
 /*
  * Set up the scalable mode pasid table entry for first only
@@ -791,17 +792,26 @@ int intel_pasid_setup_pass_through(struct intel_iommu *iommu,
 /*
  * Set the page snoop control for a pasid entry which has been set up.
  */
-void intel_pasid_setup_page_snoop_control(struct intel_iommu *iommu,
-					  struct device *dev, u32 pasid)
+int intel_pasid_setup_page_snoop_control(struct intel_iommu *iommu,
+					 struct device *dev, u32 pasid)
 {
 	struct pasid_entry *pte;
 	u16 did;
+
+	if (pkvm_enabled()) {
+		struct device_domain_info *info = dev_iommu_priv_get(dev);
+
+		if (!info || !info->pasid_table)
+			return -ENODEV;
+
+		return pkvm_pasid_setup_pgsnp(info, pasid);
+	}
 
 	spin_lock(&iommu->lock);
 	pte = intel_pasid_get_entry(dev, pasid);
 	if (WARN_ON(IS_ERR(pte) || !pasid_pte_is_present(pte))) {
 		spin_unlock(&iommu->lock);
-		return;
+		return -ENODEV;
 	}
 
 	pasid_set_pgsnp(pte);
@@ -809,6 +819,7 @@ void intel_pasid_setup_page_snoop_control(struct intel_iommu *iommu,
 	spin_unlock(&iommu->lock);
 
 	intel_pasid_flush_present(iommu, dev, pasid, did, pte);
+	return 0;
 }
 #endif /* !__PKVM_HYP__ */
 
