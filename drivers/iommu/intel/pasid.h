@@ -352,17 +352,21 @@ int intel_pasid_setup_nested(struct intel_iommu *iommu, struct pkvm_device *dev,
 			     bool force_snoop);
 #endif
 #ifndef __PKVM_HYP__
-void intel_pasid_tear_down_entry(struct intel_iommu *iommu,
-				 struct device *dev, u32 pasid,
-				 bool fault_ignore);
+void intel_pasid_flush_present(struct intel_iommu *iommu, struct device *dev,
+			       u32 pasid, u16 did, struct pasid_entry *pte);
+void intel_pasid_tear_down_entry(struct intel_iommu *iommu, struct device *dev,
+				 u32 pasid, bool fault_ignore);
 #else
+void intel_pasid_flush_present(struct intel_iommu *iommu,
+			       struct pkvm_device *dev, u32 pasid, u16 did,
+			       struct pasid_entry *pte);
 void intel_pasid_tear_down_entry(struct intel_iommu *iommu,
 				 struct pkvm_device *dev, u32 pasid,
 				 bool fault_ignore,
 				 struct dmar_domain **domain);
 #endif
-void intel_pasid_setup_page_snoop_control(struct intel_iommu *iommu,
-					  struct device *dev, u32 pasid);
+int intel_pasid_setup_page_snoop_control(struct intel_iommu *iommu,
+					 struct device *dev, u32 pasid);
 int intel_pasid_setup_sm_context(struct device *dev);
 void intel_pasid_teardown_sm_context(struct device *dev);
 

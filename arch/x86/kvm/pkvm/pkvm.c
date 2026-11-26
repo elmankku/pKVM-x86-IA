@@ -2225,6 +2225,12 @@ void pkvm_handle_host_hypercall(struct kvm_vcpu *vcpu)
 	case __pkvm__iommu_pasid_teardown:
 		ret = pkvm_iommu_pasid_teardown(&in.iommu_pasid_teardown.data);
 		break;
+	case __pkvm__iommu_pasid_setup_pgsnp:
+		ret = pkvm_iommu_pasid_setup_pgsnp(pkvm_hc_input1(vcpu),
+						   pkvm_hc_input2(vcpu),
+						   pkvm_hc_input3(vcpu),
+						   pkvm_hc_input4(vcpu));
+		break;
 	case __pkvm__iommu_alloc_domain:
 		ret = pkvm_iommu_alloc_domain(&in.iommu_alloc_domain.data);
 		break;

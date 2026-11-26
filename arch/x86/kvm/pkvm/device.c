@@ -6,7 +6,6 @@
 #include "pkvm.h"
 #include "device.h"
 #include "debug.h"
-#include "init.h"
 #include "iommu.h"
 
 static DEFINE_PKVM_SPINLOCK(devices_lock);
@@ -22,8 +21,9 @@ struct pkvm_assigned_device {
 	// function returning the index regardless of how the device is stored.
 	u32 index;
 	u32 group_id;
-	struct intel_iommu *iommu;
 	u16 bdf;
+	/* FIXME: Should store these to platform specific structures */
+	struct intel_iommu *iommu;
 } pkvm_devices[MAX_PKVM_DEVICES];
 
 static struct pkvm_assigned_device *find_by_bdf_locked(u16 bdf)
@@ -70,8 +70,6 @@ int pkvm_assign_device(int vm_handle, u16 bdf, u32 group_id, u64 iommu_phys)
 	iommu = iommu_from_phys(iommu_phys);
 	if (!iommu || iommu->reg_phys != iommu_phys)
 		return -EINVAL;
-	if (sm_supported(iommu))
-		return -EOPNOTSUPP;
 
 	pkvm_vm = pkvm_get_vm(vm_handle);
 	if (!pkvm_vm)
