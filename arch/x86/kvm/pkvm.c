@@ -478,6 +478,10 @@ static int pkvm_vm_assign_device(struct device *dev, void *data)
 	WARN_ONCE(ret, "pkvm assign device 0x%x failed, err = %d\n", devid,
 		  ret);
 
+	/* Protected DMA domains do not enforce cache coherency. */
+	if (!ret)
+		kvm_arch_register_noncoherent_dma(assign->kvm);
+
 out_pm:
 	pm_runtime_put(dev);
 	return ret;
@@ -505,6 +509,9 @@ static int pkvm_vm_reclaim_device(struct device *dev, struct kvm *kvm)
 	ret = pkvm_hypercall(vm_reclaim_device, kvm->arch.pkvm.handle, devid);
 	if (ret && ret != -ENODEV)
 		return ret;
+
+	if (!ret)
+		kvm_arch_unregister_noncoherent_dma(kvm);
 
 	/* Also retry restoration if a previous reclaim already detached it. */
 	return pkvm_host_restore_device_context(dev);
