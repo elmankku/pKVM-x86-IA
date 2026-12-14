@@ -439,10 +439,51 @@ static void pgtable_free_child(struct pkvm_pgtable_visit_ctx *ctx)
 	}
 }
 
+static int split_mapped_leaf(struct pkvm_pgtable_visit_ctx *ctx)
+{
+	const struct pkvm_pgtable_mm_ops *mm_ops = ctx->pgt->mm_ops;
+	const struct pkvm_pgtable_ops *pgt_ops = ctx->pgt->pgt_ops;
+	void *ptep = ctx->ptep;
+	void *page;
+
+	page = pgtable_alloc_page(mm_ops, NULL);
+	if (!page)
+		return -ENOMEM;
+
+	/* Split doesn't change the translation so no need to flush tlb. */
+	pgtable_split(ctx, page);
+	pgt_ops->pte_set(ptep, ctx->pgt->cap.table_prot | __pkvm_pa(page));
+
+	return 0;
+}
+
+static int split_range_walker(struct pkvm_pgtable_visit_ctx *ctx,
+			      unsigned long walk_flags, void *const arg)
+{
+	const struct pkvm_pgtable_ops *ops = ctx->pgt->pgt_ops;
+	unsigned long size = ops->level_to_size(ctx->level);
+
+	if (!ops->pte_huge(ctx->ptep) || leaf_in_addr_range(size, ctx->addr, ctx->end))
+		return 0;
+
+	return split_mapped_leaf(ctx);
+}
+
+/* Split present huge leaves that straddle either edge, preserving translations. */
+int pkvm_pgtable_split_range(struct pkvm_pgtable *pgt, unsigned long addr,
+			     unsigned long size)
+{
+	struct pkvm_pgtable_walker walker = {
+		.cb = split_range_walker,
+		.walk_flags = PKVM_PGTABLE_WALK_LEAF,
+	};
+
+	return pkvm_pgtable_walk(pgt, addr, size, &walker);
+}
+
 static int unmap_walker(struct pkvm_pgtable_visit_ctx *ctx, unsigned long walk_flags,
 			void *const arg)
 {
-	const struct pkvm_pgtable_mm_ops *mm_ops = ctx->pgt->mm_ops;
 	const struct pkvm_pgtable_ops *pgt_ops = ctx->pgt->pgt_ops;
 	void *ptep = ctx->ptep;
 	int ret;
@@ -458,20 +499,10 @@ static int unmap_walker(struct pkvm_pgtable_visit_ctx *ctx, unsigned long walk_f
 	 * If a huge mapping already exists at the current level, or the pte
 	 * contains annotation, split it into smaller ones.
 	 */
-	if (pgt_ops->pte_huge(ptep) || pgt_ops->pte_annotated(ptep)) {
-		void *page;
+	if (pgt_ops->pte_huge(ptep) || pgt_ops->pte_annotated(ptep))
+		return split_mapped_leaf(ctx);
 
-		page = pgtable_alloc_page(mm_ops, NULL);
-		if (!page)
-			return -ENOMEM;
-
-		/* Split doesn't change the translation so no need to flush tlb. */
-		pgtable_split(ctx, page);
-		pgt_ops->pte_set(ptep, ctx->pgt->cap.table_prot | __pkvm_pa(page));
-	} else {
-		/* Not a huge entry means it is a table entry */
-		pgtable_free_child(ctx);
-	}
+	pgtable_free_child(ctx);
 
 	return 0;
 }

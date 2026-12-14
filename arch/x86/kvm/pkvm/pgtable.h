@@ -153,6 +153,8 @@ int pkvm_pgtable_walk(struct pkvm_pgtable *pgt, unsigned long vaddr,
 int pkvm_pgtable_map(struct pkvm_pgtable *pgt, unsigned long vaddr,
 		     unsigned long phys, unsigned long size, u64 prot,
 		     struct pkvm_memcache *mc);
+int pkvm_pgtable_split_range(struct pkvm_pgtable *pgt, unsigned long addr,
+			     unsigned long size);
 int pkvm_pgtable_unmap(struct pkvm_pgtable *pgt, unsigned long vaddr,
 		       unsigned long phys, unsigned long size);
 int pkvm_pgtable_set_owner(struct pkvm_pgtable *pgt, unsigned long vaddr,

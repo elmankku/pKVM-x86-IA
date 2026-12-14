@@ -5049,6 +5049,7 @@ INTERVAL_TREE_DEFINE(struct pkvm_mapping, node, gfn_t, __subtree_last,
 static int pkvm_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 {
 	struct pkvm_mapping *mapping, *old_mapping;
+	unsigned long flags;
 	gfn_t base_gfn;
 	gfn_t nr_pages;
 	int r;
@@ -5087,6 +5088,10 @@ static int pkvm_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 	if (is_page_fault_stale(vcpu, fault))
 		goto out_unlock;
 
+	flags = fault->map_writable ? PKVM_VM_MMU_MAP_WRITABLE : 0;
+	if (!pkvm_is_protected_vcpu(vcpu) && pkvm_is_mmio_pfn(fault->pfn))
+		flags |= PKVM_VM_MMU_MAP_MMIO;
+
 	kvm_mmu_hugepage_adjust(vcpu, fault);
 
 	base_gfn = gfn_round_for_level(fault->gfn, fault->goal_level);
@@ -5105,7 +5110,7 @@ static int pkvm_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 
 	r = pkvm_hypercall(vm_mmu_map,
 			   base_gfn << PAGE_SHIFT, fault->pfn << PAGE_SHIFT,
-			   nr_pages << PAGE_SHIFT, fault->map_writable);
+			   nr_pages << PAGE_SHIFT, flags);
 	if (r)
 		goto out_unlock;
 

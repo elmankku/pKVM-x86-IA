@@ -170,6 +170,10 @@ struct pkvm_host_device_ops {
 void __init pkvm_register_host_device_ops(const struct pkvm_host_device_ops *ops);
 #endif
 
+/* Flags for vm_mmu_map. */
+#define PKVM_VM_MMU_MAP_WRITABLE	BIT(0)
+#define PKVM_VM_MMU_MAP_MMIO		BIT(1)
+
 #define TO_PKVM_HC(f)		CONCATENATE(__pkvm__, f)
 
 enum pkvm_hc {

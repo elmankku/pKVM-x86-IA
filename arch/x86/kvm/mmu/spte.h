@@ -531,6 +531,10 @@ static inline u64 get_mmio_spte_generation(u64 spte)
 	return gen;
 }
 
+#ifdef CONFIG_PKVM_X86
+bool pkvm_is_mmio_pfn(kvm_pfn_t pfn);
+#endif
+
 bool spte_needs_atomic_update(u64 spte);
 
 bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,

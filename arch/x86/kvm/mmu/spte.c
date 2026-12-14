@@ -138,6 +138,13 @@ static bool kvm_is_mmio_pfn(kvm_pfn_t pfn, int *is_host_mmio)
 	return *is_host_mmio;
 }
 
+#ifdef CONFIG_PKVM_X86
+bool pkvm_is_mmio_pfn(kvm_pfn_t pfn)
+{
+	return __kvm_is_mmio_pfn(pfn);
+}
+#endif
+
 static void kvm_track_host_mmio_mapping(struct kvm_vcpu *vcpu)
 {
 	struct kvm_mmu_page *root = root_to_sp(vcpu->arch.mmu->root.hpa);

@@ -1824,25 +1824,35 @@ static int pkvm_protected_apic_has_interrupt(struct kvm_vcpu *vcpu, bool *has_in
 }
 
 static int pkvm_vm_mmu_map(unsigned long gpa, unsigned long hpa,
-			   unsigned long size, bool writable)
+			   unsigned long size, unsigned long flags)
 {
 	struct kvm_vcpu *vcpu = this_cpu_read(cur_guest_vcpu);
+	bool writable = !!(flags & PKVM_VM_MMU_MAP_WRITABLE);
+	bool mmio = !!(flags & PKVM_VM_MMU_MAP_MMIO);
+	bool is_protected;
 	int ret;
 
-	if (!vcpu)
+	if (!vcpu || (flags & ~(PKVM_VM_MMU_MAP_WRITABLE | PKVM_VM_MMU_MAP_MMIO)))
 		return -EINVAL;
+
+	is_protected = pkvm_is_protected_vcpu(vcpu);
+	if (is_protected && (mmio || !writable))
+		return -EPERM;
 
 	ret = pkvm_guest_mmu_refill_memcache(to_pkvm_vcpu(vcpu));
 	if (ret)
 		return ret;
 
-	if (pkvm_is_protected_vcpu(vcpu)) {
-		if (!writable)
-			return -EPERM;
-
+	if (is_protected) {
 		ret = pkvm_host_donate_guest(vcpu, gpa, hpa, size);
 	} else {
-		ret = pkvm_host_share_guest(vcpu, gpa, hpa, size, writable);
+		if (mmio) {
+			ret = pkvm_host_share_guest_mmio(vcpu, gpa, hpa, size,
+							 writable);
+		} else {
+			ret = pkvm_host_share_guest(vcpu, gpa, hpa, size,
+						    writable);
+		}
 	}
 
 	return ret;

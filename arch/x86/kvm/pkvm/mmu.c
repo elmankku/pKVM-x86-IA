@@ -499,6 +499,42 @@ static void drain_pool(struct pkvm_pool *pool, struct pkvm_memcache *host_mc)
 	}
 }
 
+static int check_host_mmio_pgstate(unsigned long phys, unsigned long size,
+				   enum pkvm_page_state expected_state);
+
+static int release_host_mmio_leaf(struct pkvm_pgtable_visit_ctx *ctx,
+				 unsigned long walk_flags, void *const arg)
+{
+	struct pkvm_pgtable *pgt = ctx->pgt;
+	unsigned long leaf_size = pgt->pgt_ops->level_to_size(ctx->level);
+	u64 pte = pgt->pgt_ops->pte_get(ctx->ptep);
+
+	/*
+	 * A host leaf belongs to a single share. Teardown can visit its
+	 * contiguous GPA range in several smaller guest leaves. Release it
+	 * on the last visit, after all preceding fragments are accounted for.
+	 */
+	if (ALIGN_DOWN(ctx->addr, leaf_size) + leaf_size > ctx->end)
+		return 0;
+
+	if (pkvm_pte_pgstate(pgt, &pte) == PKVM_PAGE_SHARED_OWNED) {
+		pte = pkvm_pte_set_pgstate(pte, pgt, PKVM_PAGE_OWNED);
+		pgt->pgt_ops->pte_set(ctx->ptep, pte);
+	}
+
+	return 0;
+}
+
+static void release_host_mmio_share(unsigned long hpa, unsigned long size)
+{
+	struct pkvm_pgtable_walker walker = {
+		.cb = release_host_mmio_leaf,
+		.walk_flags = PKVM_PGTABLE_WALK_LEAF,
+	};
+
+	BUG_ON(pkvm_pgtable_walk(&host_mmu, hpa, size, &walker));
+}
+
 static int host_reclaim_guest_walker(struct pkvm_pgtable_visit_ctx *ctx,
 				     unsigned long walk_flags,
 				     void *const arg)
@@ -540,6 +576,11 @@ static int host_reclaim_guest_walker(struct pkvm_pgtable_visit_ctx *ctx,
 		break;
 	case PKVM_PAGE_SHARED_BORROWED:
 		BUG_ON(pkvm_is_protected_vm(kvm));
+		if (is_mmio_range(phys, size)) {
+			BUG_ON(check_host_mmio_pgstate(phys, size, PKVM_PAGE_SHARED_OWNED));
+			release_host_mmio_share(phys, size);
+			return 0;
+		}
 		BUG_ON(check_host_mem_pgstate(phys, size, PKVM_PAGE_SHARED_OWNED,
 					      PKVM_ID_HOST, false));
 		break;
@@ -622,10 +663,19 @@ static int for_each_contig_range(struct pkvm_pgtable *pgt,
 	int ret;
 
 	while (size) {
+		struct range region;
+
 		pkvm_pgtable_lookup_range(pgt, vaddr, size, &cur_vaddr,
 					  &cur_size, &phys, &prot);
 		if (cur_size == 0 || cur_vaddr != vaddr)
 			return -EPERM;
+
+		/* Adjacent leaves can be contiguous across a memblock boundary. */
+		pkvm_find_addr_range(phys, &region);
+		if (cur_size - 1 > region.end - phys)
+			cur_size = region.end - phys + 1;
+		if (!PAGE_ALIGNED(cur_size))
+			return -EINVAL;
 
 		ret = cb(cur_vaddr, phys, cur_size, prot, arg);
 		if (ret)
@@ -730,6 +780,28 @@ static int check_guest_host_state(struct pkvm_vm *pkvm_vm,
 				     __check_guest_host_state, &host_state);
 }
 
+static int prepare_host_unshare_guest(unsigned long gpa, unsigned long hpa,
+				      unsigned long size, u64 prot, void *arg)
+{
+	struct pkvm_vm *vm = arg;
+	int ret;
+
+	if (is_mmio_range(hpa, size)) {
+		ret = check_host_mmio_pgstate(hpa, size, PKVM_PAGE_SHARED_OWNED);
+		if (ret)
+			return ret;
+
+		ret = pkvm_pgtable_split_range(&host_mmu, hpa, size);
+	} else {
+		ret = check_host_mem_pgstate(hpa, size, PKVM_PAGE_SHARED_OWNED,
+					     PKVM_ID_HOST, false);
+	}
+	if (ret)
+		return ret;
+
+	return pkvm_pgtable_split_range(&vm->mmu, gpa, size);
+}
+
 static int __host_unshare_guest(unsigned long gpa, unsigned long hpa,
 				unsigned long size, u64 prot, void *arg)
 {
@@ -739,6 +811,11 @@ static int __host_unshare_guest(unsigned long gpa, unsigned long hpa,
 	ret = pkvm_pgtable_unmap(&pkvm_vm->mmu, gpa, hpa, size);
 	if (ret)
 		return ret;
+
+	if (is_mmio_range(hpa, size)) {
+		release_host_mmio_share(hpa, size);
+		return 0;
+	}
 
 	for_each_pkvm_page(page, hpa, size) {
 		BUG_ON(!page->host_share_guest_count);
@@ -1726,6 +1803,7 @@ unlock:
  * decrements the host_share_guest_count counters of the physical memory pages
  * which were mapped by this GPA range, and if a page's host_share_guest_count
  * becomes zero, changes this page's state to exclusively owned by the host.
+ * For MMIO, restore exclusive ownership in the host stage-2 PTEs.
  * The guest must be a non-protected VM. The @gpa and @size are required to be
  * PAGE_SIZE aligned.
  *
@@ -1743,14 +1821,91 @@ int pkvm_host_unshare_guest(struct kvm *kvm, unsigned long gpa,
 	pkvm_host_mmu_lock();
 	pkvm_guest_mmu_lock(pkvm_vm);
 
-	ret = check_guest_host_state(pkvm_vm, gpa, size,
-				     PKVM_PAGE_SHARED_BORROWED,
-				     PKVM_PAGE_SHARED_OWNED);
+	ret = check_guest_pgstate(pkvm_vm, gpa, size, PKVM_PAGE_SHARED_BORROWED);
+	if (ret)
+		goto unlock;
+
+	/* Finish all potentially allocating splits before revoking access. */
+	ret = for_each_contig_range(&pkvm_vm->mmu, gpa, size,
+				    prepare_host_unshare_guest, pkvm_vm);
 	if (ret)
 		goto unlock;
 
 	ret = for_each_contig_range(&pkvm_vm->mmu, gpa, size,
 				    __host_unshare_guest, kvm);
+unlock:
+	pkvm_guest_mmu_unlock(pkvm_vm);
+	pkvm_host_mmu_unlock();
+
+	return ret;
+}
+
+/*
+ * Caller holds the page-table lock. Keep newly installed leaves separate
+ * from adjacent shares so rollback can remove them without allocating.
+ */
+static int map_mmio_share(struct pkvm_pgtable *pgt, unsigned long addr,
+			  unsigned long hpa, unsigned long size, u64 prot,
+			  struct pkvm_memcache *mc)
+{
+	bool coalesce = pgt->cap.coalesce_on_map;
+	int ret;
+
+	pgt->cap.coalesce_on_map = false;
+	ret = pkvm_pgtable_map(pgt, addr, hpa, size, prot, mc);
+	pgt->cap.coalesce_on_map = coalesce;
+	return ret;
+}
+
+int pkvm_host_share_guest_mmio(struct kvm_vcpu *vcpu, unsigned long gpa,
+			       unsigned long hpa, unsigned long size,
+			       bool writable)
+{
+	u64 prot;
+	struct pkvm_vm *pkvm_vm = to_pkvm_vcpu(vcpu)->pkvm_vm;
+	int ret;
+
+	if (!is_valid_addr_range(gpa, size, true) ||
+	    !is_valid_pa_range(hpa, size, true) ||
+	    !is_mmio_range(hpa, size))
+		return -EINVAL;
+
+	if (WARN_ON_ONCE(pkvm_is_protected_vcpu(vcpu)))
+		return -EPERM;
+
+	pkvm_host_mmu_lock();
+	pkvm_guest_mmu_lock(pkvm_vm);
+
+	/* We don't have page metadata for MMIO pages. We don't allow multiple
+	 * shares or aliases */
+	ret = check_host_mmio_pgstate(hpa, size, PKVM_PAGE_OWNED);
+	if (ret)
+		goto unlock;
+
+	ret = check_guest_pgstate(pkvm_vm, gpa, size, PKVM_PAGE_NONE);
+	if (ret)
+		goto unlock;
+
+	prot = host_mmu_pte_prot_rwx(true) |
+	       host_mmu.pgt_ops->pte_mk_pgstate(PKVM_PAGE_SHARED_OWNED);
+	ret = map_mmio_share(&host_mmu, hpa, hpa, size, prot, NULL);
+	if (ret)
+		goto undo_host_state;
+
+	prot = pkvm_vm->mmu.pgt_ops->calc_pte_perm(true, writable, true);
+	prot |= pkvm_vm->mmu.pgt_ops->pte_mk_pgstate(PKVM_PAGE_SHARED_BORROWED);
+	/* memory type bits */
+	prot |= kvm_x86_call(get_mt_mask)(vcpu, gpa >> PAGE_SHIFT, true);
+
+	ret = map_mmio_share(&pkvm_vm->mmu, gpa, hpa, size, prot,
+			     &vcpu->arch.pkvm.guest_mmu_memcache);
+	if (!ret)
+		goto unlock;
+
+	/* Remove and flush all guest translations before releasing ownership. */
+	BUG_ON(pkvm_pgtable_unmap(&pkvm_vm->mmu, gpa, hpa, size));
+undo_host_state:
+	release_host_mmio_share(hpa, size);
 unlock:
 	pkvm_guest_mmu_unlock(pkvm_vm);
 	pkvm_host_mmu_unlock();
