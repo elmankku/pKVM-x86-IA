@@ -1670,13 +1670,19 @@ static bool __pkvm_unmap_gfn_range(struct kvm *kvm, gfn_t start, gfn_t end,
 		err = pkvm_hypercall(vm_mmu_unmap, kvm->arch.pkvm.handle,
 				     m->gfn << PAGE_SHIFT,
 				     m->nr_pages << PAGE_SHIFT);
-		WARN_ONCE(err, "pkvm unmap gfn[%llx..%llx] failed, err = %d\n",
-			  m->gfn, m->gfn + m->nr_pages, err);
-
 		start = m->gfn + m->nr_pages;
-
-		pkvm_mapping_remove(m, &kvm->arch.pkvm.mappings);
-		kfree(m);
+		if (err) {
+			/*
+			 * Invalidation cannot report an unmap failure to mm.
+			 * Stop guest access before the backing can be reused.
+			 */
+			kvm_vm_dead(kvm);
+			pr_err_ratelimited("pKVM: stopped VM %d after unmap of GFN [%llx, %llx) failed: %d\n",
+					   kvm->arch.pkvm.handle, m->gfn, start, err);
+		} else {
+			pkvm_mapping_remove(m, &kvm->arch.pkvm.mappings);
+			kfree(m);
+		}
 
 		if (can_yield && start < end)
 			cond_resched_rwlock_write(&kvm->mmu_lock);
